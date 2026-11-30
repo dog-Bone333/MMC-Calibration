@@ -635,3 +635,507 @@ def write_results(path, result, artifacts, metadata):
         ],
     )
     wb.save(path)
+
+
+# 五、binout 已导出历史曲线的塑性应变加权计算（不直接读取 binout）
+
+
+def _history_table(ws):
+    rows = list(ws.values)
+    if not rows or not rows[0]:
+        raise InputError(f"{ws.title}: empty table")
+    headers = list(rows[0])
+    if any(v is None for v in headers) or len(set(headers)) != len(headers):
+        raise InputError(f"{ws.title}: missing or duplicate headers")
+    return pd.DataFrame(
+        [r for r in rows[1:] if any(v is not None for v in r)], columns=headers
+    )
+
+
+def read_history_input(path):
+    """读取已经从 binout 导出的曲线，原表单独保留，不改写输入文件。"""
+    path = Path(path)
+    if path.suffix.lower() == ".csv":
+        raw = pd.read_csv(path, encoding="utf-8-sig")
+        settings = pd.DataFrame()
+    elif path.suffix.lower() == ".xlsx":
+        wb = load_workbook(path, data_only=False)
+        if "History_Data" not in wb:
+            raise InputError("Excel requires a History_Data sheet")
+        for name in ["History_Data", "Case_Settings"]:
+            if name in wb and any(c.data_type == "f" for row in wb[name] for c in row):
+                raise InputError("History input formulas must be replaced with values")
+        raw = _history_table(wb["History_Data"])
+        settings = (
+            _history_table(wb["Case_Settings"])
+            if "Case_Settings" in wb
+            else pd.DataFrame()
+        )
+    else:
+        raise InputError(
+            "History input must be an exported .xlsx or UTF-8 .csv, not raw binout"
+        )
+    return (
+        raw,
+        settings,
+        {
+            "input_path": str(path.resolve()),
+            "input_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "source": "User-exported binout history; original binout not read",
+        },
+    )
+
+
+def write_history_template(path):
+    """模板是合成格式示例，不包含真实试验观测或已确认失效。"""
+    path = Path(path)
+    if path.exists():
+        raise InputError("History template exists; choose a new filename")
+    wb = Workbook()
+    wb.remove(wb.active)
+    add_sheet(
+        wb,
+        "History_Data",
+        ["Case", "Time", "Eta", "EPS", "Lode"],
+        [
+            ["FORMAT_DEMO", 0.0, 0.1, 0.0, 0.0],
+            ["FORMAT_DEMO", 1.0, 0.2, 0.1, 0.1],
+            ["FORMAT_DEMO", 3.0, 0.4, 0.4, 0.3],
+        ],
+    )
+    add_sheet(
+        wb,
+        "Case_Settings",
+        ["Case", "End_Time", "Fracture_Time", "Fracture_Confirmed"],
+        [
+            ["FORMAT_DEMO", None, None, False],
+        ],
+    )
+    notes = [
+        [
+            "Data",
+            "FORMAT DEMONSTRATION ONLY. Replace rows with your exported histories. One Case must identify one material point and one stored layer.",
+        ],
+        [
+            "Required",
+            "Common time: Case,Time,Eta,EPS. Case defaults to Case_1 when omitted. Optional Lode,Alive,Valid,Sigma_eq,Element_ID,Layer. Keep Eta and EPS from the same point/layer.",
+        ],
+        [
+            "Independent time",
+            "Alternatively use Time_Eta,Eta,Time_EPS,EPS; optional Time_Lode,Lode. Unequal grids require --align-time linear. No extrapolation; raw samples remain in output.",
+        ],
+        [
+            "Units",
+            "Eta, Lode and EPS are dimensionless. All time columns and settings must use the same time unit. EPS must be cumulative equivalent plastic strain, not total strain.",
+        ],
+        [
+            "Window",
+            "End_Time includes the last sample <= cutoff. Fracture_Time and the first Alive=1 to 0 transition exclude the deletion state. Full history is retained separately.",
+        ],
+        [
+            "Failure",
+            "Fracture_Confirmed=TRUE asserts that the chosen endpoint is the final observed valid state before failure. Without that assertion or Alive deletion evidence, EPS_end is an observation, not fracture strain.",
+        ],
+        [
+            "Average",
+            "sum(0.5*(Eta_i+Eta_i+1)*(EPS_i+1-EPS_i))/sum(EPS_i+1-EPS_i). Lode uses the same rule. This is not a time average.",
+        ],
+        [
+            "Quality",
+            "Times must increase strictly. EPS decreases are rejected, not clipped. Undefined state on an interval with positive EPS growth makes the full-window average unavailable. No smoothing or jump-based point removal.",
+        ],
+        [
+            "Initial EPS",
+            "If first EPS>0, the result is an observed-window average only, not a complete loading-history mean. Such rows are not placed in Fracture_Data.",
+        ],
+        [
+            "Lode",
+            "Optional; leave blank if unavailable. No conversion from average eta is silently made. Mode A candidates require valid Lode coverage.",
+        ],
+        [
+            "Fracture_Data",
+            "Contains only complete, valid, user-confirmed or deletion-observed candidates with Lode. EPS is explicitly a pre-failure proxy; review it and existing A,n before fitting. History command never starts an MMC fit.",
+        ],
+        [
+            "Commands",
+            "python mmc_run.py history --input MMC_History_Input.xlsx; use --end-time for a common cutoff or --fracture-confirmed only when evidence supports every case.",
+        ],
+    ]
+    ws = add_sheet(wb, "README", ["Topic", "Instructions"], notes)
+    ws.column_dimensions["A"].width = 25
+    ws.column_dimensions["B"].width = 110
+    for i in range(2, len(notes) + 2):
+        ws.row_dimensions[i].height = 55
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(path)
+
+
+def _history_flag(value):
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating)) and value in (0, 1):
+        return bool(value)
+    return strict_bool(value)
+
+
+def _numeric_history(frame, column):
+    try:
+        return pd.to_numeric(frame[column], errors="raise").to_numpy(dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise InputError(f"Numeric history column required: {column}") from exc
+
+
+def align_history(frame, mode="strict"):
+    """不同时间轴只在明确选择 linear 时插值，保留所有原始时间节点的并集。"""
+    frame = frame.copy(deep=True)
+    if mode not in ("strict", "linear"):
+        raise InputError("Alignment must be strict or linear")
+    for column in ["Element_ID", "Layer"]:
+        if column in frame and (
+            frame[column].isna().any() or frame[column].nunique() != 1
+        ):
+            raise InputError(
+                f"Mixed or missing {column}: use a separate Case for each material point/layer"
+            )
+    if "Time" in frame:
+        if any(c.startswith("Time_") for c in frame.columns):
+            raise InputError("Use common Time or independent time columns, not both")
+        return frame, []
+    if not {"Time_Eta", "Eta", "Time_EPS", "EPS"}.issubset(frame):
+        raise InputError("Provide Time,Eta,EPS or Time_Eta,Eta,Time_EPS,EPS")
+    if any(c in frame for c in ["Alive", "Valid", "Sigma_eq"]):
+        raise InputError(
+            "Alive/Valid/Sigma_eq need a common Time grid; their separate time base is ambiguous"
+        )
+    curves = {}
+    for value in ["Eta", "EPS", "Lode"]:
+        if value == "Lode" and (value not in frame or frame[value].isna().all()):
+            continue
+        time_column = "Time_" + value
+        if time_column not in frame:
+            raise InputError(f"Missing {time_column}; no implicit Lode time base")
+        padded = frame[[time_column, value]]
+        padded = padded[~padded.isna().all(axis=1)]
+        times = _numeric_history(padded, time_column)
+        values = _numeric_history(padded, value)
+        if (
+            len(times) < 2
+            or not np.isfinite(times).all()
+            or np.any(np.diff(times) <= 0)
+        ):
+            raise InputError(f"{time_column} must be finite and strictly increasing")
+        if value == "EPS" and (
+            not np.isfinite(values).all()
+            or np.any(values < 0)
+            or np.any(np.diff(values) < 0)
+        ):
+            raise InputError(
+                "EPS must be finite, nonnegative and nondecreasing on its original time grid"
+            )
+        curves[value] = (times, values)
+    reference = curves["EPS"][0]
+    equal = all(np.array_equal(times, reference) for times, _ in curves.values())
+    if not equal and mode != "linear":
+        raise InputError(
+            "Independent time grids differ; explicitly choose --align-time linear"
+        )
+    start = max(t[0] for t, _ in curves.values())
+    end = min(t[-1] for t, _ in curves.values())
+    if end <= start:
+        raise InputError("Time histories have no common interval")
+    grid = np.unique(
+        np.concatenate([t[(t >= start) & (t <= end)] for t, _ in curves.values()])
+    )
+    aligned = pd.DataFrame({"Time": grid})
+    for value, (times, values) in curves.items():
+        aligned[value] = np.interp(grid, times, values)
+    for column in ["Case", "Element_ID", "Layer"]:
+        if column in frame:
+            aligned[column] = frame[column].iloc[0]
+    warnings = [] if equal else ["EXPLICIT_LINEAR_TIME_ALIGNMENT"]
+    if any(t[0] < start or t[-1] > end for t, _ in curves.values()):
+        warnings.append("LIMITED_TO_COMMON_TIME_RANGE")
+    return aligned, warnings
+
+
+def average_history(
+    frame, *, end_time=None, fracture_time=None, fracture_confirmed=False
+):
+    """计算单材料点历史；无效塑性增长区间不跨接、不自动插值修补。"""
+    required = {"Time", "Eta", "EPS"}
+    if not required.issubset(frame):
+        raise InputError("Missing Time, Eta or EPS")
+    history = frame.copy(deep=True).reset_index(drop=True)
+    t = _numeric_history(history, "Time")
+    eta = _numeric_history(history, "Eta")
+    eps = _numeric_history(history, "EPS")
+    if len(t) < 2 or not np.isfinite(t).all() or np.any(np.diff(t) <= 0):
+        raise InputError(
+            "Time must be finite and strictly increasing; duplicates are not merged"
+        )
+    for value in [end_time, fracture_time]:
+        if value is not None and not np.isfinite(value):
+            raise InputError("Cutoff times must be finite")
+    lode = (
+        _numeric_history(history, "Lode")
+        if "Lode" in history
+        else np.full(len(t), np.nan)
+    )
+    history["Time"], history["Eta"], history["EPS"], history["Lode"] = t, eta, eps, lode
+    valid = (
+        np.array([_history_flag(v) for v in history.Valid])
+        if "Valid" in history
+        else np.ones(len(t), dtype=bool)
+    )
+    alive = (
+        np.array([_history_flag(v) for v in history.Alive])
+        if "Alive" in history
+        else np.ones(len(t), dtype=bool)
+    )
+    warnings = []
+    if not alive[0]:
+        raise InputError(
+            "The first recorded point is already deleted; failure history is incomplete"
+        )
+    deleted = np.flatnonzero(alive[:-1] & ~alive[1:]) + 1
+    deletion_time = float(t[deleted[0]]) if len(deleted) else None
+    if np.any(~alive[:-1] & alive[1:]):
+        warnings.append("ALIVE_REVIVAL_IN_FULL_HISTORY")
+    events = [v for v in (deletion_time, fracture_time) if v is not None]
+    event = min(events) if events else None
+    if (
+        deletion_time is not None
+        and fracture_time is not None
+        and deletion_time != fracture_time
+    ):
+        warnings.append("DELETION_AND_GIVEN_FRACTURE_TIME_DIFFER")
+    selected = np.ones(len(t), dtype=bool)
+    if end_time is not None:
+        selected &= t <= end_time
+    if event is not None:
+        if event > t[-1]:
+            warnings.append("FRACTURE_EVENT_BEYOND_RECORDED_HISTORY")
+        selected &= t < event
+    indices = np.flatnonzero(selected)
+    if len(indices) < 2:
+        raise InputError(
+            "Fewer than two recorded states inside the selected pre-event window"
+        )
+    last = int(indices[-1])
+    e = eps[indices]
+    if not np.isfinite(e).all() or np.any(e < 0) or np.any(np.diff(e) < 0):
+        raise InputError(
+            "Selected EPS must be finite, nonnegative and nondecreasing; no increments are clipped"
+        )
+    de = np.diff(e)
+    total = float(e[-1] - e[0])
+    positive = de > 0
+    state_valid = valid & alive
+    if "Sigma_eq" in history:
+        q = _numeric_history(history, "Sigma_eq")
+        state_valid &= np.isfinite(q) & (q > 0)
+    eta_valid = state_valid & np.isfinite(eta)
+    lode_valid = state_valid & np.isfinite(lode) & (np.abs(lode) <= 1)
+    eta_ok = eta_valid[indices[:-1]] & eta_valid[indices[1:]]
+    lode_ok = lode_valid[indices[:-1]] & lode_valid[indices[1:]]
+    eta_terms = np.full(len(de), np.nan)
+    lode_terms = np.full(len(de), np.nan)
+    eta_terms[~positive] = 0.0
+    lode_terms[~positive] = 0.0
+    good_eta = positive & eta_ok
+    good_lode = positive & lode_ok
+    eta_terms[good_eta] = (
+        (eta[indices[:-1]][good_eta] + eta[indices[1:]][good_eta]) * 0.5 * de[good_eta]
+    )
+    lode_terms[good_lode] = (
+        (lode[indices[:-1]][good_lode] + lode[indices[1:]][good_lode])
+        * 0.5
+        * de[good_lode]
+    )
+    eta_complete = total > 0 and bool(np.all(eta_ok[positive]))
+    lode_complete = total > 0 and bool(np.all(lode_ok[positive]))
+    eta_average = float(np.sum(eta_terms) / total) if eta_complete else None
+    lode_average = float(np.sum(lode_terms) / total) if lode_complete else None
+    if total <= 0:
+        warnings.append("NO_PLASTIC_STRAIN_INCREMENT")
+    elif not eta_complete:
+        warnings.append("UNDEFINED_ETA_DURING_PLASTIC_INCREMENT")
+    if not np.isfinite(lode).any():
+        warnings.append("LODE_HISTORY_NOT_PROVIDED")
+    elif not lode_complete:
+        warnings.append("INCOMPLETE_LODE_COVERAGE")
+    if e[0] > 0:
+        warnings.append("NONZERO_INITIAL_EPS_OBSERVED_WINDOW_ONLY")
+    jumps = (
+        np.isfinite(eta[indices[:-1]])
+        & np.isfinite(eta[indices[1:]])
+        & (np.abs(np.diff(eta[indices])) > 0.5)
+    )
+    if jumps.any():
+        warnings.append("ETA_JUMP_RETAINED_REVIEW_RAW_HISTORY")
+    history["In_Window"] = selected
+    history["Eta_State_Valid"] = eta_valid
+    history["Lode_State_Valid"] = lode_valid
+    interval = pd.DataFrame(
+        {
+            "Time_Start": t[indices[:-1]],
+            "Time_End": t[indices[1:]],
+            "EPS_Increment": de,
+            "Eta_Trapezoid_Term": eta_terms,
+            "Lode_Trapezoid_Term": lode_terms,
+            "Eta_Endpoints_Valid": eta_ok,
+            "Lode_Endpoints_Valid": lode_ok,
+            "Eta_Jump_Over_0_5": jumps,
+        }
+    )
+    evidence = bool(fracture_confirmed or deletion_time is not None)
+    proxy = evidence and bool(state_valid[last])
+    if end_time is not None and end_time > t[-1]:
+        warnings.append("REQUESTED_CUTOFF_BEYOND_RECORDED_HISTORY")
+        proxy = False
+    if event is not None:
+        pre_event = np.flatnonzero(t < event)
+        proxy &= last == int(pre_event[-1]) and event <= t[-1]
+    if evidence and not proxy:
+        warnings.append("SELECTED_ENDPOINT_NOT_CONFIRMED_PREFAILURE_STATE")
+    ready = bool(proxy and e[0] == 0 and eta_complete and lode_complete and e[-1] > 0)
+    if (
+        "ALIVE_REVIVAL_IN_FULL_HISTORY" in warnings
+        or "DELETION_AND_GIVEN_FRACTURE_TIME_DIFFER" in warnings
+    ):
+        ready = False
+    summary = {
+        "Eta_avg": eta_average,
+        "Lode_avg": lode_average,
+        "EPS_Start": float(e[0]),
+        "EPS_End": float(e[-1]),
+        "Plastic_Increment_Total": total,
+        "Window_Start": float(t[indices[0]]),
+        "Window_End": float(t[last]),
+        "First_Deletion_Time": deletion_time,
+        "Fracture_Time_Input": fracture_time,
+        "Eta_Plastic_Coverage": float(de[good_eta].sum() / total) if total > 0 else 0.0,
+        "Lode_Plastic_Coverage": (
+            float(de[good_lode].sum() / total) if total > 0 else 0.0
+        ),
+        "Fracture_Strain_Proxy": float(e[-1]) if proxy else None,
+        "EPS_Label": "PREFAILURE_EPS_PROXY" if proxy else "OBSERVED_END_EPS",
+        "MMC_Mode_A_Candidate": ready,
+        "Status": "CALCULATED" if eta_complete else "INCOMPLETE_AVERAGE",
+        "Warnings": "; ".join(warnings),
+    }
+    return summary, history, interval
+
+
+def calculate_histories(
+    raw, settings=None, *, alignment="strict", end_time=None, fracture_confirmed=False
+):
+    """逐工况处理；失败工况仍保留原表并在汇总中记录，不编造数据。"""
+    frame = raw.copy(deep=True)
+    if "Case" not in frame:
+        frame.insert(0, "Case", "Case_1")
+    if frame.empty or frame.Case.isna().any():
+        raise InputError("History cases must be nonempty")
+    frame["Case"] = frame.Case.astype(str).str.strip()
+    if frame.Case.eq("").any():
+        raise InputError("Blank case name")
+    configurations = {}
+    if settings is not None and not settings.empty:
+        allowed = {"Case", "End_Time", "Fracture_Time", "Fracture_Confirmed"}
+        if "Case" not in settings or set(settings) - allowed:
+            raise InputError(
+                "Case_Settings requires Case and only End_Time,Fracture_Time,Fracture_Confirmed"
+            )
+        for row in settings.to_dict("records"):
+            case = str(row["Case"]).strip()
+            if case in configurations or case not in set(frame.Case):
+                raise InputError("Duplicate or unknown Case_Settings case: " + case)
+            configurations[case] = row
+    summaries, histories, intervals, candidates = [], [], [], []
+    for case, group in frame.groupby("Case", sort=False):
+        try:
+            config = configurations.get(case, {})
+
+            def setting(name, fallback):
+                value = config.get(name)
+                return fallback if value is None or pd.isna(value) else value
+
+            cutoff = setting("End_Time", end_time)
+            failure = setting("Fracture_Time", None)
+            confirmed = _history_flag(setting("Fracture_Confirmed", fracture_confirmed))
+            aligned, notes = align_history(group, alignment)
+            summary, history, interval = average_history(
+                aligned,
+                end_time=float(cutoff) if cutoff is not None else None,
+                fracture_time=float(failure) if failure is not None else None,
+                fracture_confirmed=confirmed,
+            )
+            summary = {"Case": case, **summary}
+            if notes:
+                summary["Warnings"] = "; ".join(notes + [summary["Warnings"]]).strip(
+                    "; "
+                )
+                # A truncated intersection may omit the true pre-failure endpoint.
+                if "LIMITED_TO_COMMON_TIME_RANGE" in notes:
+                    summary["MMC_Mode_A_Candidate"] = False
+                    summary["Fracture_Strain_Proxy"] = None
+                    summary["EPS_Label"] = "OBSERVED_END_EPS"
+            history["Case"] = case
+            interval.insert(0, "Case", case)
+            summaries.append(summary)
+            histories.append(history)
+            intervals.append(interval)
+            if summary["MMC_Mode_A_Candidate"]:
+                candidates.append(
+                    [
+                        case,
+                        summary["Eta_avg"],
+                        summary["Lode_avg"],
+                        summary["Fracture_Strain_Proxy"],
+                        1.0,
+                        True,
+                    ]
+                )
+        except (InputError, ValueError, TypeError) as exc:
+            summaries.append(
+                {
+                    "Case": case,
+                    "Status": "INVALID_INPUT",
+                    "Warnings": str(exc),
+                    "MMC_Mode_A_Candidate": False,
+                }
+            )
+    return {
+        "summary": pd.DataFrame(summaries),
+        "history": (
+            pd.concat(histories, ignore_index=True)
+            if histories
+            else pd.DataFrame(columns=["Case", "Time", "Eta", "EPS", "In_Window"])
+        ),
+        "intervals": (
+            pd.concat(intervals, ignore_index=True)
+            if intervals
+            else pd.DataFrame(
+                columns=["Case", "Time_Start", "Time_End", "EPS_Increment"]
+            )
+        ),
+        "candidates": pd.DataFrame(
+            candidates,
+            columns=[
+                "Case",
+                "Eta_avg",
+                "Lode_avg",
+                "Fracture_Strain",
+                "Weight",
+                "Enabled",
+            ],
+        ),
+        "raw": raw.copy(deep=True),
+        "settings": (
+            settings.copy(deep=True)
+            if settings is not None and not settings.empty
+            else pd.DataFrame(
+                columns=["Case", "End_Time", "Fracture_Time", "Fracture_Confirmed"]
+            )
+        ),
+    }

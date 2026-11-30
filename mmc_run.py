@@ -47,7 +47,16 @@ from pathlib import Path
 import argparse
 import sys
 from datetime import datetime
-from mmc_data import ExcelReader, write_input, write_results
+from mmc_data import (
+    ExcelReader,
+    write_input,
+    write_results,
+    add_sheet,
+    read_history_input,
+    write_history_template,
+    calculate_histories,
+)
+from openpyxl import Workbook
 from mmc_fit import CalibrationError, fit
 from mmc_model import MODEL_VERSION, SOURCE, fracture_strain, plane_stress_lode
 
@@ -426,7 +435,214 @@ def run(inp, output):
     return result
 
 
-# 三、命令行入口
+# 三、binout 已导出曲线的平均状态计算
+
+
+def run_history(
+    input_path, output, *, alignment="strict", end_time=None, fracture_confirmed=False
+):
+    """只计算历史曲线，不调用 MMC 优化器，不覆盖已有输入或结果。"""
+    raw, settings, metadata = read_history_input(input_path)
+    result = calculate_histories(
+        raw,
+        settings,
+        alignment=alignment,
+        end_time=end_time,
+        fracture_confirmed=fracture_confirmed,
+    )
+    out = Path(output)
+    if out.exists() and any(out.iterdir()):
+        raise ValueError(
+            "History output directory is not empty; choose another --output"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    metadata.update(
+        {
+            "calculation": "sum(0.5*(state_i+state_i+1)*delta_EPS)/sum(delta_EPS)",
+            "alignment": alignment,
+            "end_time_option": end_time,
+            "fracture_confirmed_option": fracture_confirmed,
+            "endpoint_rule": "last recorded state <= End_Time and strictly before fracture/deletion time",
+            "raw_input_preserved": True,
+            "missing_positive_increment_policy": "return unavailable full-window average; never bridge gaps",
+            "jump_policy": "flag |delta_eta|>0.5 for review only; retain every valid sample",
+            "time_unit": "user input unit; must be consistent across columns and settings",
+            "utc_timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    wb = Workbook()
+    wb.remove(wb.active)
+    for key, name in [
+        ("summary", "Summary"),
+        ("intervals", "Intervals"),
+        ("history", "Aligned_History"),
+        ("raw", "Raw_Input"),
+        ("settings", "Case_Settings"),
+        ("candidates", "Fracture_Data"),
+    ]:
+        frame = result[key]
+        add_sheet(
+            wb, name, list(frame.columns), frame.itertuples(index=False, name=None)
+        )
+    notes = [
+        ["Input metadata", metadata],
+        [
+            "Raw data",
+            "Raw_Input preserves every supplied row. Aligned_History marks In_Window; later rows never enter the selected-window average.",
+        ],
+        [
+            "Averages",
+            "EPS-increment weighted trapezoidal averages, not time means. Nonzero initial EPS gives only an observed-window mean, not a complete-loading mean.",
+        ],
+        [
+            "Missing values",
+            "Positive EPS intervals need valid state at both endpoints. Missing values are not bridged. Zero-EPS increments contribute zero even if state is undefined.",
+        ],
+        [
+            "Fracture strain",
+            "Fracture_Strain_Proxy is a last-recorded pre-failure EPS proxy, not a verified exact failure strain. Otherwise EPS_End is only an observation.",
+        ],
+        [
+            "Identity",
+            "User must supply same-point, same-layer histories. Element_ID and Layer, if supplied, must remain constant within Case. The actual through-thickness trigger cannot be inferred from these curves.",
+        ],
+        [
+            "Candidates",
+            "Fracture_Data includes only complete Mode A candidates with finite Lode and a supported EPS proxy. Copy only after review into the existing MMC template, keeping the correct material A,n. No fit is executed here.",
+        ],
+        [
+            "No Lode",
+            "Eta and EPS alone can give average eta; they cannot establish average Lode. Missing Lode remains blank. Plane-stress inference is not performed by this command.",
+        ],
+        [
+            "Jump review",
+            "Eta jumps are flagged, not filtered. Inspect available Sigma_eq, principal stresses, Alive and EPS increments in Raw_Input; absent tensor data cannot distinguish redistribution from numerical error.",
+        ],
+        [
+            "Time resolution",
+            "Cutoffs snap to existing recorded states; no fracture-time EPS is invented. Explicit linear time alignment is an interpolation approximation, never extrapolation.",
+        ],
+    ]
+    sheet = add_sheet(wb, "README", ["Topic", "Notes"], notes)
+    sheet.column_dimensions["A"].width = 25
+    sheet.column_dimensions["B"].width = 110
+    for i in range(2, len(notes) + 2):
+        sheet.row_dimensions[i].height = 65
+    for column in result["summary"].columns:
+        if column == "Warnings":
+            index = result["summary"].columns.get_loc(column) + 1
+            ws = wb["Summary"]
+            ws.column_dimensions[ws.cell(1, index).column_letter].width = 80
+            for row in range(2, ws.max_row + 1):
+                ws.row_dimensions[row].height = 45
+    wb.save(out / "MMC_History_Results.xlsx")
+    dump(
+        out / "MMC_History_Metadata.json",
+        {**metadata, "summary": result["summary"].to_dict("records")},
+    )
+    lines = [
+        "# 应力状态历史计算报告",
+        "输入为用户已从 binout 导出的曲线；本命令未读取原始 binout，也未执行 MMC 拟合。",
+        "平均值采用同一材料点、同一存储层的塑性应变增量加权梯形积分。分母为所选窗口 EPS_end−EPS_start；EPS_start>0 时不能称为完整加载历史平均值。",
+        "原始行保存在 Raw_Input；Aligned_History 的 In_Window 明确区分积分窗口与后续历史。有效突变不会被过滤或平滑。",
+        "Fracture_Strain_Proxy 仅为有失效依据时的删除前/失效前末次记录 EPS 代理值。没有依据时仅报告 EPS_End。",
+        "| Case | 平均 eta | 平均 Lode | 末端 EPS | EPS 类型 | 状态 |",
+        "|---|---:|---:|---:|---|---|",
+    ]
+
+    def number(value):
+        return f"{value:.8g}" if value is not None and np.isfinite(value) else "—"
+
+    for row in result["summary"].to_dict("records"):
+        case = str(row["Case"]).replace("|", "\\|").replace("\n", " ")
+        lines.append(
+            f'| {case} | {number(row.get("Eta_avg"))} | {number(row.get("Lode_avg"))} | {number(row.get("EPS_End"))} | {row.get("EPS_Label", "—")} | {row["Status"]} |'
+        )
+    lines += [
+        "",
+        "[详细数据与区间积分](MMC_History_Results.xlsx)",
+        "Fracture_Data 只列出具备完整三维输入的候选点，仍需复核后复制到现有标定模板，并保留正确的 A、n。缺少 Lode 的曲线只计算已有量，不强行生成三维拟合点。",
+        "若提示 Eta_Jump，需结合原始应力、alive 和 EPS 增量人工判断；本计算不把突变自行判定为数值错误。",
+    ]
+    for index, (case, frame) in enumerate(
+        result["history"].groupby("Case", sort=False), 1
+    ):
+        selected = frame.In_Window.to_numpy(dtype=bool)
+        figure, axes = plt.subplots(1, 3, figsize=(15, 4.5))
+        axes[0].plot(frame.EPS, frame.Eta, color="0.75", label="Full supplied history")
+        axes[0].plot(
+            frame.EPS[selected],
+            frame.Eta[selected],
+            "o-",
+            ms=3,
+            label="Selected window",
+        )
+        axes[0].set(xlabel="Equivalent plastic strain", ylabel="Stress triaxiality eta")
+        if np.isfinite(frame.Lode).any():
+            axes[1].plot(frame.EPS, frame.Lode, color="0.75")
+            axes[1].plot(frame.EPS[selected], frame.Lode[selected], "o-", ms=3)
+        else:
+            axes[1].text(
+                0.5,
+                0.5,
+                "Lode history not supplied",
+                ha="center",
+                va="center",
+                transform=axes[1].transAxes,
+            )
+        axes[1].set(xlabel="Equivalent plastic strain", ylabel="Normalized Lode")
+        axes[2].plot(frame.Time, frame.EPS, color="0.75", label="Full supplied history")
+        axes[2].plot(
+            frame.Time[selected],
+            frame.EPS[selected],
+            "o-",
+            ms=3,
+            label="Selected window",
+        )
+        record = result["summary"].set_index("Case").loc[case]
+        axes[2].axvline(
+            record.Window_End,
+            linestyle="--",
+            color="tab:blue",
+            label="Selected last state",
+        )
+        for key, label in [
+            ("First_Deletion_Time", "First deletion"),
+            ("Fracture_Time_Input", "Given fracture time"),
+        ]:
+            value = record.get(key)
+            if value is not None and np.isfinite(value):
+                axes[2].axvline(value, linestyle=":", label=label)
+        axes[2].set(xlabel="Time (input unit)", ylabel="Equivalent plastic strain")
+        axes[0].legend(fontsize=8)
+        axes[2].legend(fontsize=8)
+        for axis in axes:
+            axis.grid(alpha=0.2)
+        figure.suptitle(
+            f"History {index}: full history and selected integration window"
+        )
+        figure.tight_layout()
+        name = f"History_{index:03d}.png"
+        figure.savefig(out / name, dpi=160)
+        plt.close(figure)
+        lines += ["", f"{case}", f"![History {index}]({name})"]
+    for row in result["summary"].to_dict("records"):
+        warning = row.get("Warnings")
+        if isinstance(warning, str) and warning:
+            lines += ["", f'{row["Case"]}: {warning}']
+    report = ""
+    for index, line in enumerate(lines):
+        separator = (
+            "\n"
+            if index and line.startswith("|") and lines[index - 1].startswith("|")
+            else "\n\n"
+        )
+        report += (separator if index else "") + line
+    (out / "MMC_History_Report.md").write_text(report + "\n", encoding="utf-8")
+    return result
+
+
+# 四、命令行入口
 
 
 def main(argv=None):
@@ -440,8 +656,48 @@ def main(argv=None):
     p.add_argument("--output", type=Path)
     p = sub.add_parser("template")
     p.add_argument("--output", type=Path, default=Path("input/MMC_Input_Template.xlsx"))
+    p = sub.add_parser(
+        "history-template", help="Create template for exported time histories"
+    )
+    p.add_argument("--output", type=Path, default=Path("MMC_History_Input.xlsx"))
+    p = sub.add_parser(
+        "history", help="Calculate plastic-strain-weighted stress-state averages"
+    )
+    p.add_argument("--input", required=True, type=Path)
+    p.add_argument("--output", type=Path)
+    p.add_argument("--align-time", choices=["strict", "linear"], default="strict")
+    p.add_argument("--end-time", type=float)
+    p.add_argument(
+        "--fracture-confirmed",
+        action="store_true",
+        help="Assert the chosen endpoints have failure evidence; not inferred from final EPS",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.command == "history-template":
+            write_history_template(args.output)
+            print(args.output.resolve())
+            return 0
+        if args.command == "history":
+            out = args.output or Path("output") / datetime.now().strftime(
+                "history_%Y%m%d_%H%M%S_%f"
+            )
+            result = run_history(
+                args.input,
+                out,
+                alignment=args.align_time,
+                end_time=args.end_time,
+                fracture_confirmed=args.fracture_confirmed,
+            )
+            print(result["summary"].to_string(index=False))
+            print("Output:", out.resolve())
+            return (
+                2
+                if result["summary"]
+                .Status.isin(["INVALID_INPUT", "INCOMPLETE_AVERAGE"])
+                .any()
+                else 0
+            )
         if args.command == "template":
             if args.output.exists():
                 raise ValueError("Template exists; choose a new filename")
