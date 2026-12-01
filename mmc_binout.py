@@ -23,7 +23,15 @@ import numpy as np
 import pandas as pd
 from openpyxl import Workbook, load_workbook
 
-from mmc_data import InputError, add_sheet, _history_flag
+from mmc_data import (
+    InputError,
+    add_sheet,
+    _history_flag,
+    file_hash,
+    json_write,
+    d3hsp_events,
+    stress_invariants,
+)
 
 VERSION = "manual-binout-reader-1.0"
 SOURCE = "https://open-lasso-python.github.io/lasso-python/dyna/Binout/"
@@ -57,59 +65,6 @@ DEFAULT_FIELDS = dict(
         ],
     )
 )
-NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
-EVENT = re.compile(
-    rf"\b(shell|solid)\s+element\s+(\d+)\s+(?:failed|deleted)\s+at\s+time\s+({NUMBER})\b",
-    re.IGNORECASE,
-)
-
-
-def file_hash(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def json_write(path, value):
-    Path(path).write_text(
-        json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
-
-
-def d3hsp_events(path):
-    """仅接受明确包含实体类型、ID、事件和时间的行；保留行号和原文。"""
-    events, unmatched = [], []
-    with Path(path).open(encoding="utf-8", errors="replace") as stream:
-        for line_number, line in enumerate(stream, 1):
-            match = EVENT.search(line)
-            if match:
-                kind, eid, time = match.groups()
-                value = float(time.replace("D", "E").replace("d", "e"))
-                if not np.isfinite(value) or value < 0:
-                    raise InputError(f"Invalid d3hsp event time at line {line_number}")
-                events.append(
-                    dict(
-                        Element_Type=kind.lower(),
-                        Element_ID=int(eid),
-                        Time=value,
-                        Line=line_number,
-                        Text=line.rstrip(),
-                    )
-                )
-            elif re.search(
-                r"\b(?:shell|solid)\s+element\b.*\b(?:failed|deleted)\b", line, re.I
-            ):
-                unmatched.append(dict(Line=line_number, Text=line.rstrip()))
-    return {
-        "events": events,
-        "unparsed_event_lines": unmatched,
-        "absence_means": "No matching log evidence; not proof of survival",
-        "path": str(Path(path).resolve()),
-        "sha256": file_hash(path),
-    }
 
 
 def open_binout(pattern):
@@ -168,46 +123,6 @@ def positive_integer(value, name):
     if not np.isfinite(number) or number < 1 or number != int(number):
         raise InputError(f"{name} must be a positive integer")
     return int(number)
-
-
-def stress_invariants(stresses):
-    """顺序 xx,yy,zz,xy,yz,xz；拉应力为正。归一化 Lode：1-2 acos(xi)/pi。"""
-    s = np.asarray(stresses, dtype=float)
-    if s.ndim != 2 or s.shape[1] != 6:
-        raise InputError("Six same-point stress components are required")
-    tensors = np.zeros((len(s), 3, 3))
-    tensors[:, 0, 0], tensors[:, 1, 1], tensors[:, 2, 2] = s[:, 0], s[:, 1], s[:, 2]
-    for i, j, k in [(0, 1, 3), (1, 2, 4), (0, 2, 5)]:
-        tensors[:, i, j] = tensors[:, j, i] = s[:, k]
-    finite = np.isfinite(s).all(axis=1)
-    principal = np.full((len(s), 3), np.nan)
-    # Scaling avoids avoidable overflow in determinant and eigenvalue calculations.
-    scale = np.max(np.abs(s), axis=1)
-    good = finite & (scale > 0)
-    normalized = tensors[good] / scale[good, None, None]
-    mean = np.trace(normalized, axis1=1, axis2=2) / 3
-    dev = normalized - mean[:, None, None] * np.eye(3)
-    q = np.sqrt(1.5 * np.sum(dev * dev, axis=(1, 2)))
-    eta, lode, equivalent = [np.full(len(s), np.nan) for _ in range(3)]
-    equivalent[finite & (scale == 0)] = 0
-    principal[finite & (scale == 0)] = 0
-    principal[good] = np.linalg.eigvalsh(normalized)[:, ::-1] * scale[good, None]
-    equivalent[good] = q * scale[good]
-    active = q > 0
-    rows = np.flatnonzero(good)[active]
-    eta[rows] = mean[active] / q[active]
-    xi = 13.5 * np.linalg.det(dev[active]) / q[active] ** 3
-    lode[rows] = 1 - 2 * np.arccos(np.clip(xi, -1, 1)) / np.pi
-    return pd.DataFrame(
-        dict(
-            Eta=eta,
-            Lode=lode,
-            Sigma_eq=equivalent,
-            Principal_1=principal[:, 0],
-            Principal_2=principal[:, 1],
-            Principal_3=principal[:, 2],
-        )
-    )
 
 
 def read_point(binary, point, fields):

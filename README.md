@@ -1,6 +1,6 @@
 # MMC-Calibration
 
-四个核心 Python 文件，加一个可选的 binout/d3hsp 读取脚本：支持 Excel 断裂数据拟合，也支持从 binout 导出的应力状态时间曲线计算塑性应变加权平均值。
+四个核心 Python 文件，加一个 d3plot 读取脚本：手动指定壳单元与存储层，提取应力/EPS/删除历史，计算塑性应变加权平均应力状态；也支持 Excel 断裂数据拟合。
 
 ## 文件
 
@@ -10,11 +10,67 @@
 | `mmc_data.py` | Excel/CSV 历史积分、模板、数据读写和校验 |
 | `mmc_fit.py` | 有界多初值拟合、误差与局部辨识性分析 |
 | `mmc_run.py` | 运行入口、绘图和结果输出 |
-| `mmc_binout.py` | 可选：按手动指定单元/层读取 binout 和 d3hsp |
+| `mmc_d3plot.py` | 推荐：按手动指定壳单元/存储层读取 d3plot，d3hsp 核对事件 |
+| `mmc_binout.py` | 旧版可选：仅在 binout 已含单元历史时使用；d3plot 模式不需要此文件 |
 
 将需要的文件放在同一个文件夹即可，无需安装本项目。运行时不联网、不下载或安装依赖，不调用 LS-DYNA。
 
-## 使用
+## 推荐：从 d3plot 读取，不需要 Branch
+
+将 **mmc_model.py、mmc_data.py、mmc_fit.py、mmc_run.py、mmc_d3plot.py** 五个文件放在同一文件夹。已有版本至少需要更新 `mmc_data.py` 并增加 `mmc_d3plot.py`。d3plot 模式不依赖 `mmc_binout.py`。
+
+环境需已有 NumPy、SciPy、pandas、openpyxl、matplotlib、Plotly 和 **lasso-python**；程序不联网安装任何库。d3plot 文件族必须完整保留，例如 `d3plot`、`d3plot01`、`d3plot02`。
+
+**第一步：生成选点表。**
+
+```bash
+python mmc_d3plot.py template --output MMC_D3plot_Points.xlsx
+```
+
+打开 Excel 的 `Points`，每个想读取的单元/层填写一行：
+
+| 列 | 填写内容 |
+|---|---|
+| Case | 自定义唯一名称，例如 Shear_Center_L1 |
+| D3plot | 基础文件路径，例如 `D:/case/d3plot` |
+| D3hsp | 同一次计算的 d3hsp 路径；可留空 |
+| Element_ID | 你要读取的壳单元 ID |
+| Layer | 你要读取的**存储层**，从 1 开始 |
+| Window | 默认 `OWN_DELETION`，或 `FIRST_SHELL_DELETION` |
+| End_Time | 可选截止时间，单位与仿真结果一致 |
+
+**没有 Branch、Channel_Map、层数或展平排列配置。** 程序从 d3plot 数组读取实际层数并核对 ID 映射，模板不预填单元或层，不自动选择中心位置或首次失效位置。
+
+若不确定有哪些单元及存储层，先检查文件：
+
+```bash
+python mmc_d3plot.py inspect --d3plot "D:/case/d3plot" --output D3plot_Inventory.json
+```
+
+清单包括完整壳单元 ID、状态数量、实际保存层数与数组结构。**模型有 5 个厚度积分点，不意味着 d3plot 保存了 5 层。** 若文件仅保存 3 层，Layer 只能选 1～3；这些是存储位置，不能未经核对当成原始积分点编号，也不能自动认定为触发失效的积分点。
+
+**第二步：读取并计算。**
+
+```bash
+python mmc_d3plot.py extract --input MMC_D3plot_Points.xlsx --calculate
+```
+
+省略 `--calculate` 则只提取历史。默认输出到新的 `output/d3plot_时间戳/`：
+
+- `MMC_Extracted_History.xlsx`：完整选点应力、EPS、Alive、三轴度、Lode、主应力和源状态序号。
+- `D3plot_Extraction_Audit.json`：全部 d3plot 分卷哈希、ID/层映射、删除区间、d3hsp 原文和核对结果。
+- `D3plot_Extraction_Report.md`：读取成功/失败说明。
+- `history_calculation/`：原有历史积分功能生成的 Excel、曲线图和报告。
+
+`OWN_DELETION` 积分截至所选单元自身删除前的最后记录状态；没有删除时只报告观察值。`FIRST_SHELL_DELETION` 对应全模型首次壳单元删除前的窗口，不改变你选定的位置。`End_Time` 可进一步提前截止。所有窗口之后的数据仍完整导出，不按突变、数值大小或平滑程度删除数据。
+
+`Alive=0` 视为删除；非零正值（可能是材料编号）视为存活。d3hsp 只提供核对证据：日志失效时间应位于“上一次存活输出时刻 < 日志时间 ≤ 第一次删除输出时刻”的区间。正常的时间离散差不会被当成冲突；真正矛盾时停止该点处理。日志只有单元级证据时，仍不能确定真实触发积分点。
+
+此版直接读取功能支持壳单元。刚性壳的压缩数组只有能由材料类型验证映射时才处理；缺少应力/EPS/Alive、层不一致、时间重复、未知 ID 或映射不明都会报告错误，不猜测、不补零。删除前 EPS 为所选存储层的代理值，不是已经核实的精确材料断裂应变。
+
+实现采用 [LASSO D3plot 数组定义](https://open-lasso-python.github.io/lasso-python/dyna/ArrayType/)。没有执行 MMC 重新拟合、材料卡修改或 LS-DYNA 计算。
+
+## Excel 拟合与导出曲线模式
 
 需要已有的 **Python 3.10+** 环境，以及 NumPy、SciPy、pandas、openpyxl、matplotlib、Plotly。
 
@@ -119,7 +175,7 @@ python mmc_run.py history --input histories.xlsx --align-time linear
 
 模板是纯格式演示：Eta 为 0.1、0.2、0.4，EPS 为 0、0.1、0.4 时，平均三轴度应为 **0.2625**。默认未确认失效，因此候选断裂数据为空。
 
-## 从 binout 与 d3hsp 直接读取：手动指定位置
+## 旧版可选：binout 与 d3hsp 读取
 
 额外复制 `mmc_binout.py`，与四个核心文件放在一起。此功能还需要当前 Python 环境**已经具备 lasso-python**；不联网，不安装依赖。缺少该库时仍可使用前面的 Excel/CSV 导出曲线模式。
 
@@ -196,6 +252,8 @@ Mode A 提供平均 eta、归一化 Lode 和断裂应变。Mode B 缺少 Lode �
 
 ## 已执行验证
 
-四文件版本在阻断网络连接的本地环境中通过 72 项测试（44 项既有回归测试和 28 项历史计算测试），并实际执行历史模板→计算→Excel/PNG/报告输出演示。测试覆盖加权积分、截止窗口、删除事件、缺失值、时间对齐、原始数据保留和原有 MMC 拟合。该结果不表示已在用户公司电脑上验证。本仓库只提供上述五个源文件及本说明，不包含安装包、虚拟环境或试验数据。
+四文件版本在阻断网络连接的本地环境中通过 72 项测试（44 项既有回归测试和 28 项历史计算测试），并实际执行历史模板→计算→Excel/PNG/报告输出演示。测试覆盖加权积分、截止窗口、删除事件、缺失值、时间对齐、原始数据保留和原有 MMC 拟合。该结果不表示已在用户公司电脑上验证。本仓库提供核心脚本、读取器及使用说明，不包含安装包、虚拟环境或试验数据。
 
 新增读取器已通过 26 项测试，与原有测试合计 **98 项通过**。包含实际 LSDA 格式的合成 binout 读取、两种手动层布局、已知应力状态、旋转不变性、d3hsp 事件、缺失字段拒绝及接入原有历史积分的演示。合成文件不代表真实 LS-DYNA 算例验证；当前本地六工况原始 binout 缺少单元应力/EPS 分支，因此真实应力提取尚未在这些文件上验证。
+
+当前 d3plot 版本已通过 **122 项测试**（包括 24 项新增 d3plot 测试）。真实 Scherzug 文件的 688 号单元第 1 存储层已完成只读端到端技术测试：102 个状态，EPS 与源数组在 Excel 序列化精度范围内一致，d3hsp 事件与 d3plot 删除区间相符。此测试选点仅用于验证代码，不构成材料标定选点或工程可靠性结论。

@@ -542,7 +542,7 @@ def run_history(
     )
     lines = [
         "# 应力状态历史计算报告",
-        "输入为用户已从 binout 导出的曲线；本命令未读取原始 binout，也未执行 MMC 拟合。",
+        "输入为 Excel/CSV 中的材料点历史；原始求解文件的来源和读取证据见对应读取报告（如有）。本步骤未执行 MMC 拟合。",
         "平均值采用同一材料点、同一存储层的塑性应变增量加权梯形积分。分母为所选窗口 EPS_end−EPS_start；EPS_start>0 时不能称为完整加载历史平均值。",
         "原始行保存在 Raw_Input；Aligned_History 的 In_Window 明确区分积分窗口与后续历史。有效突变不会被过滤或平滑。",
         "Fracture_Strain_Proxy 仅为有失效依据时的删除前/失效前末次记录 EPS 代理值。没有依据时仅报告 EPS_End。",
@@ -607,7 +607,7 @@ def run_history(
             label="Selected last state",
         )
         for key, label in [
-            ("First_Deletion_Time", "First deletion"),
+            ("First_Deletion_Time", "Selected element deletion"),
             ("Fracture_Time_Input", "Given fracture time"),
         ]:
             value = record.get(key)
