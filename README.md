@@ -1,6 +1,6 @@
 # MMC-Calibration
 
-四个可直接复制运行的 Python 文件：支持 Excel 断裂数据拟合，也支持从 binout 导出的应力状态时间曲线计算塑性应变加权平均值。
+四个核心 Python 文件，加一个可选的 binout/d3hsp 读取脚本：支持 Excel 断裂数据拟合，也支持从 binout 导出的应力状态时间曲线计算塑性应变加权平均值。
 
 ## 文件
 
@@ -10,8 +10,9 @@
 | `mmc_data.py` | Excel/CSV 历史积分、模板、数据读写和校验 |
 | `mmc_fit.py` | 有界多初值拟合、误差与局部辨识性分析 |
 | `mmc_run.py` | 运行入口、绘图和结果输出 |
+| `mmc_binout.py` | 可选：按手动指定单元/层读取 binout 和 d3hsp |
 
-将四个文件放在同一个文件夹即可，无需安装本项目。运行时不联网、不下载或安装依赖，不调用 LS-DYNA。
+将需要的文件放在同一个文件夹即可，无需安装本项目。运行时不联网、不下载或安装依赖，不调用 LS-DYNA。
 
 ## 使用
 
@@ -118,6 +119,71 @@ python mmc_run.py history --input histories.xlsx --align-time linear
 
 模板是纯格式演示：Eta 为 0.1、0.2、0.4，EPS 为 0、0.1、0.4 时，平均三轴度应为 **0.2625**。默认未确认失效，因此候选断裂数据为空。
 
+## 从 binout 与 d3hsp 直接读取：手动指定位置
+
+额外复制 `mmc_binout.py`，与四个核心文件放在一起。此功能还需要当前 Python 环境**已经具备 lasso-python**；不联网，不安装依赖。缺少该库时仍可使用前面的 Excel/CSV 导出曲线模式。
+
+1. 查看实际输出内容：
+
+```bash
+python mmc_binout.py inspect --binout "D:/case/binout*" --d3hsp "D:/case/d3hsp"
+```
+
+若存在单元输出分支，再查看其字段、ID 预览和每状态数组长度：
+
+```bash
+python mmc_binout.py inspect --binout "D:/case/binout*" --branch elout/shell --output inventory.json
+```
+
+2. 生成选点配置表：
+
+```bash
+python mmc_binout.py template --output MMC_Read_Points.xlsx
+```
+
+在 `Points` 中填写：
+
+| 列 | 填写方式 |
+|---|---|
+| Case | 自定义且唯一；每个单元/层一个名称 |
+| Binout | 文件路径或同一工况的 `binout*` 文件族 |
+| D3hsp | 同一次计算的 d3hsp；可留空 |
+| Branch | 实际单元输出分支，如 `elout/shell` |
+| Element_Type | `shell` 或 `solid`，与分支一致 |
+| Element_ID | **你指定的单元 ID**；不会自动找中心或首次失效单元 |
+| Layer | **你指定的存储积分层位置，从 1 开始** |
+| Layer_Count | 该 binout 实际保存的层数，不是 d3plot 保存层数 |
+| Layout | `element_layer` 或 `layer_element`，见下方说明 |
+| Layout_Confirmed | 核对输出布局后填写 TRUE；模板默认 FALSE |
+| End_Time | 可选积分截止时间，与结果文件使用相同时间单位 |
+
+`element_layer` 表示“单元1的所有层、单元2的所有层……”；`layer_element` 表示“第1层的所有单元、第2层的所有单元……”。数组长度只能验证数量，不能证明排列顺序。必须根据输出设置和可核对的后处理结果确认，程序不自动选择。实体 ID 不重复、固定层数、固定排列的输出是初版支持范围；重复 ID、变长布局、改变的 ID 表或缺失状态会停止该点读取。
+
+`Channel_Map` 为每个 Case 指定时间、ID、EPS 和六个应力分量的实际字段名。默认 `sig_xx` 等名称只是配置示例，以 `inspect` 结果为准。所有分量必须来自同一单元、同一存储层、同一时刻和同一正交坐标系，拉应力为正，单位一致。
+
+默认要求完整应力张量。只有物理与输出约定明确支持时，才可将 `Szz`、`Syz` 或 `Sxz` 的字段名显式写为 `ZERO`；该假设会保留在结果中。程序不静默采用平面应力，不把没有输出的 EPS 或应力当成零。
+
+3. 提取并调用已有历史计算：
+
+```bash
+python mmc_binout.py extract --input MMC_Read_Points.xlsx --calculate
+```
+
+省略 `--calculate` 则只导出历史。结果位于新的 `output/binout_时间戳/`：
+
+- `MMC_Extracted_History.xlsx`：完整选点应力、EPS、三轴度、Lode、等效应力、主应力、源状态、配置和窗口信息。
+- `Extraction_Audit.json`：实际文件哈希、字段映射、d3hsp 事件原文及行号、成功/失败原因。
+- `Extraction_Report.md`：选点读取状态。
+- `history_calculation/`：加上 `--calculate` 后生成的已有历史积分结果、图和报告。
+
+对缺失字段不跳过状态、不重新选择位置、不拿相邻单元代替。有效突变完整保留。若某点失败，退出码为 2，成功点仍保存，失败原因单独记录；不要把部分成功当成所有位置均可用。
+
+**d3hsp 的用途是匹配你指定单元的明确失效/删除事件。** 没有匹配日志不等于没有失效。匹配到单元删除时，历史积分截至该事件之前；其他单元先删除不改变读取位置。如需统一 Window A，请手动填写相应 `End_Time`。单元级日志不能证明所选积分层触发失效，所得 EPS 仍是“所选层在单元删除前的应变代理值”。原始 binout/d3hsp 不被修改，也不启动 MMC 拟合或 LS-DYNA。
+
+应力不变量使用 `q=sqrt(3/2*s:s)`、`eta=mean(sigma)/q`、`Lode=1−2*acos(27*J3/(2*q^3))/pi`。纯拉伸 Lode=1、纯剪切=0、等双轴拉伸=-1。零等效应力时 Eta/Lode 未定义，不填零。坐标旋转不改变这些不变量，但不能混合不同坐标系的应力分量。
+
+实现基于 [LASSO Binout/LSDA 读取接口](https://open-lasso-python.github.io/lasso-python/dyna/Binout/)。**仅有 nodout、secforc、rcforc 等分支时，无法从中恢复单元应力/EPS 历史；d3hsp 也无法补齐这些曲线。** 请先检查实际保存了哪些单元历史输出，本工具不会更改算例或自动补算。
+
 ## 公式与适用范围
 
 采用 Bai–Wierzbicki 原文 Eq.32 的明确三参数特化：`c_eta=0`、`c_theta_c=1`、`c3=c_theta_s`。A 与 c2 使用相同应力单位；其他模型参数和应变均无量纲。
@@ -130,4 +196,6 @@ Mode A 提供平均 eta、归一化 Lode 和断裂应变。Mode B 缺少 Lode �
 
 ## 已执行验证
 
-四文件版本在阻断网络连接的本地环境中通过 72 项测试（44 项既有回归测试和 28 项历史计算测试），并实际执行历史模板→计算→Excel/PNG/报告输出演示。测试覆盖加权积分、截止窗口、删除事件、缺失值、时间对齐、原始数据保留和原有 MMC 拟合。该结果不表示已在用户公司电脑上验证。本仓库只提供上述四个源文件及本说明，不包含安装包、虚拟环境或试验数据。
+四文件版本在阻断网络连接的本地环境中通过 72 项测试（44 项既有回归测试和 28 项历史计算测试），并实际执行历史模板→计算→Excel/PNG/报告输出演示。测试覆盖加权积分、截止窗口、删除事件、缺失值、时间对齐、原始数据保留和原有 MMC 拟合。该结果不表示已在用户公司电脑上验证。本仓库只提供上述五个源文件及本说明，不包含安装包、虚拟环境或试验数据。
+
+新增读取器已通过 26 项测试，与原有测试合计 **98 项通过**。包含实际 LSDA 格式的合成 binout 读取、两种手动层布局、已知应力状态、旋转不变性、d3hsp 事件、缺失字段拒绝及接入原有历史积分的演示。合成文件不代表真实 LS-DYNA 算例验证；当前本地六工况原始 binout 缺少单元应力/EPS 分支，因此真实应力提取尚未在这些文件上验证。
