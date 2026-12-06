@@ -1,11 +1,15 @@
 # MMC-Calibration
 
-四个核心 Python 文件，加一个 d3plot 读取脚本：手动指定壳单元与存储层，提取应力/EPS/删除历史，计算塑性应变加权平均应力状态；也支持 Excel 断裂数据拟合。
+直接运行的 Python 脚本：支持弹性与塑性强化标定、MMC 断裂拟合，以及手动指定位置的 d3plot 历史读取。各流程独立运行，适合复制到已有 Python 环境的离线电脑。
+
+数据准备和逐步运行请先看 [数据提供指南](DATA_GUIDE.md)。
 
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
+| `hardening_models.py` | Hollomon、Swift、Voce、Swift–Voce 公式、拟合与独立 A/n 近似 |
+| `mmc_hardening.py` | 弹塑性输入模板、数据转换、模型比较和报告入口 |
 | `mmc_model.py` | MMC 数学公式与平面应力相容关系 |
 | `mmc_data.py` | Excel/CSV 历史积分、模板、数据读写和校验 |
 | `mmc_fit.py` | 有界多初值拟合、误差与局部辨识性分析 |
@@ -14,6 +18,93 @@
 | `mmc_binout.py` | 旧版可选：仅在 binout 已含单元历史时使用；d3plot 模式不需要此文件 |
 
 将需要的文件放在同一个文件夹即可，无需安装本项目。运行时不联网、不下载或安装依赖，不调用 LS-DYNA。
+
+## 新增：弹性与塑性强化标定
+
+将 `mmc_hardening.py`、`hardening_models.py`、`mmc_data.py`、`mmc_model.py` 放在同一文件夹。仅运行此功能时不需要 lasso 或 Plotly。Python 环境需已经具备 NumPy、SciPy、pandas、openpyxl、matplotlib；程序不安装依赖，也不联网。
+
+### 1. 生成输入表
+
+两种主要输入各有一个模板：
+
+```bash
+python mmc_hardening.py template --mode true_plastic --output Hardening_True_Plastic_Input.xlsx
+python mmc_hardening.py template --mode engineering --output Hardening_Engineering_Input.xlsx
+```
+
+也支持 `--mode true_total`：单轴真应力—总对数应变。模板数据来自合成 Swift 模型，仅用于演示代码。工程模板是数学转换演示，不是已验证的实际均匀拉伸试验。
+
+### 2. 填入数据和区间
+
+`Stress_Strain` 中填写 `Strain`、`Stress`、`Weight`、`Enabled`。权重非负，TRUE 且权重大于零的点参与处理；有效应变必须递增。原始行全部保留，不平滑、不自动排序、不合并重复点。
+
+`Settings` 的主要设置如下：
+
+| 设置 | 含义 |
+|---|---|
+| `Input_Mode` | `true_plastic`、`engineering` 或 `true_total` |
+| `Stress_Unit` | 例如 MPa；所有应力、E 和应力参数使用相同单位 |
+| `Strain_Unit` | `fraction`（0.01 表示 1%）或 `percent`（1 表示 1%） |
+| `E_Mode`、`E` | `fixed` 使用已知 E；`fit` 从显式弹性区间拟合 E |
+| `Elastic_Min`、`Elastic_Max` | E 拟合区间，按输入应变类型，始终用小数应变 |
+| `Uniform_End_Strain` | 工程输入必须填写的均匀变形截止工程应变，始终用小数应变 |
+| `Plastic_Min`、`Plastic_Max` | 四个模型使用相同的等效塑性应变拟合区间 |
+| `Objective` | `absolute`、`relative` 或 `log` |
+| `Swift_Voce_Alpha` | 固定混合系数，严格在 0 和 1 之间 |
+| `Multi_Start_Count`、`Random_Seed` | 多初值数量与固定随机种子 |
+| `Max_Function_Evaluations` | 每个初值的最大函数评估次数 |
+| `MMC_AN_Source` | 独立幂律近似的来源：`raw_data` 或某个模型名称 |
+| `MMC_Min`、`MMC_Max` | 提取 A/n 的显式塑性区间，最小值必须大于零 |
+| `MMC_Max_Relative_Error` | A/n 近似误差门槛，默认 0.05（5%） |
+| `Demonstration_Data` | 真实数据改为 FALSE；模板保持 TRUE |
+
+`Parameter_Bounds` 为每个模型的每个参数指定初值、下界和上界。默认应力参数边界按常见 MPa 量级提供；改用 Pa 或其他应力量级时必须相应修改边界。`Nu` 可填写已知泊松比，程序不从单轴轴向曲线推断它。
+
+工程量仅在你确认的均匀变形区间转换：
+
+```text
+true_stress = engineering_stress * (1 + engineering_strain)
+true_total_strain = log(1 + engineering_strain)
+plastic_strain = true_total_strain - true_stress / E
+```
+
+截止点之后保留原始值，转换结果留空，不用于标定。颈缩后的名义曲线不能直接用上述公式；需要独立修正的局部真实数据。真应力—塑性应变输入不能识别 E；若只有这种输入，使用已知 E 或保留弹性参数未确定状态。E 拟合采用弹性区间加权过原点直线，报告偏移与非线性诊断，不自动清零或裁剪负塑性应变。
+
+### 3. 运行
+
+```bash
+python mmc_hardening.py fit --input Hardening_True_Plastic_Input.xlsx
+python mmc_hardening.py fit --input Hardening_Engineering_Input.xlsx
+```
+
+可用 `--output output/my_hardening_run` 指定新的输出目录。默认生成带时间戳的目录；不会覆盖非空目录。
+
+### 4. 比较模型与提取 A/n
+
+| 模型 | 公式 | 自由参数 |
+|---|---|---|
+| Hollomon | σ = K·εp^n | K、n |
+| Swift | σ = K·(ε0+εp)^n | K、ε0、n |
+| Voce | σ = σ0+Q·[1−exp(−b·εp)] | σ0、Q、b |
+| Swift–Voce | σ = α·Swift+(1−α)·Voce | K、ε0、n、σ0、Q、b；α固定 |
+
+K、σ0、Q 与输入应力同单位，其他参数无量纲。Hollomon 在零塑性应变处给出零应力，适合塑性强化段，不能表示有限初始屈服。若共同拟合区间包含零应变，程序会保留这个误差并警告；如只比较强化段，请显式提高 `Plastic_Min`。
+
+Swift–Voce 若把 α 与 K、σ0、Q 同时作为自由参数，会出现幅值补偿而无法唯一识别。因此本版固定 α，报告实际取值和其余六个自由参数；并不声称识别了物理混合比例。固定后仍检查雅可比秩、条件数、参数边界以及多初值差异。
+
+采用有界 `scipy.optimize.least_squares`。同一工作表中使用同一批数据、权重和目标函数，通过 AICc 比较模型复杂度。输出最低 AICc 模型和通过诊断的区间内候选，两者可能不同；也可能没有推荐候选。AICc 是训练数据上的相对比较，不等于独立验证。
+
+现有标准 MMC 使用幂律 σ=A·εp^n。**Swift 的指数、Voce 参数或 Swift–Voce 参数不能直接替换为 MMC 的 A/n。** 程序另外在 `MMC_Min`～`MMC_Max` 内做加权 log-log 幂律近似，并记录来源、有效区间和误差。超出观测区间、来源模型外推、诊断未通过或近似误差超限时，候选标为不可直接使用。它不会修改 MMC 输入，不会自动重新拟合断裂曲面。
+
+输出内容：
+
+- `Hardening_Fit_Results.xlsx`：模型比较、参数、弹性参数、A/n 候选、原始与转换数据、离散曲线、各初值状态和元数据。
+- `Hardening_Comparison.png`、`Hardening_Residuals.png`：拟合与残差图；观测拟合区间外用虚线表示。
+- `Elastic_Response.png`：总应变输入时生成的弹性与总曲线图。
+- `MMC_Power_Approximation.png`、`MMC_AN_Candidate.json`：独立幂律近似及候选状态。
+- `Hardening_Results.json`、`Hardening_Fit_Report.md`：完整数值结果和说明。
+
+本功能描述单调加载下的各向同性强化，未辨识屈服面、各向异性、温度、应变率或损伤。公式采用 [LS-DYNA R14 Keyword Manual 的 *DEFINE_CURVE_STRESS*，17-134～17-135 页](https://ansyshelp.ansys.com/public/Views/Secured/Doc_Assets/Release/v242/LS-DYNA_Manual_Volume_I_R14.pdf)；工程转换参见 [LS-DYNA 官方说明](https://lsdyna.ansys.com/from-engineering-to-true-strain-true-stress-2/)。
 
 ## 推荐：从 d3plot 读取，不需要 Branch
 
@@ -257,3 +348,11 @@ Mode A 提供平均 eta、归一化 Lode 和断裂应变。Mode B 缺少 Lode �
 新增读取器已通过 26 项测试，与原有测试合计 **98 项通过**。包含实际 LSDA 格式的合成 binout 读取、两种手动层布局、已知应力状态、旋转不变性、d3hsp 事件、缺失字段拒绝及接入原有历史积分的演示。合成文件不代表真实 LS-DYNA 算例验证；当前本地六工况原始 binout 缺少单元应力/EPS 分支，因此真实应力提取尚未在这些文件上验证。
 
 当前 d3plot 版本已通过 **122 项测试**（包括 24 项新增 d3plot 测试）。真实 Scherzug 文件的 688 号单元第 1 存储层已完成只读端到端技术测试：102 个状态，EPS 与源数组在 Excel 序列化精度范围内一致，d3hsp 事件与 d3plot 删除区间相符。此测试选点仅用于验证代码，不构成材料标定选点或工程可靠性结论。
+
+
+弹塑性功能新增 **25 项测试**，与此前回归测试合计 **147 项通过**，在阻断网络连接的环境中实际运行。合成工程曲线恢复 E=210000 MPa；DP590 既有材料卡曲线在 EPS=0～1 的比较中，Swift–Voce（α固定0.5）RMSE=0.4854 MPa，Swift=1.5477 MPa。另在 EPS=0.02～1 拟合得到 A=976.783703 MPa、n=0.168318466，最大相对近似误差0.654%。这些是代码与既有曲线检查，不是独立试验验证，也未改变材料卡或 MMC 断裂参数。
+
+新增测试可在已有 pytest 环境中执行：`python -m pytest tests/test_hardening.py -q`。数值函数、数据转换和命令行分开排版，源码使用 Black 格式化。
+
+
+已有 DP590 数据的串联检查脚本见 `examples/run_dp590_full_flow.py`。路径改为命令行输入；它仍是针对既有 DP590 数据结构和已审计选点的示例，所需文件、运行方式及限制见 [数据提供指南](DATA_GUIDE.md#已有-dp590-数据的整套演示)。
