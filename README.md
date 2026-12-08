@@ -8,6 +8,7 @@
 
 | 文件 | 作用 |
 |---|---|
+| `mmc_stress_strain.py` | 复用 d3plot/binout 读取器导出局部等效应力—EPS 曲线和待审核硬化输入 |
 | `hardening_models.py` | Hollomon、Swift、Voce、Swift–Voce 公式、拟合与独立 A/n 近似 |
 | `mmc_hardening.py` | 弹塑性输入模板、数据转换、模型比较和报告入口 |
 | `mmc_model.py` | MMC 数学公式与平面应力相容关系 |
@@ -356,3 +357,29 @@ Mode A 提供平均 eta、归一化 Lode 和断裂应变。Mode B 缺少 Lode �
 
 
 已有 DP590 数据的串联检查脚本见 `examples/run_dp590_full_flow.py`。路径改为命令行输入；它仍是针对既有 DP590 数据结构和已审计选点的示例，所需文件、运行方式及限制见 [数据提供指南](DATA_GUIDE.md#已有-dp590-数据的整套演示)。
+
+
+## 从 d3plot/binout 直接导出局部应力—应变曲线
+
+新增 `mmc_stress_strain.py`，复用现有选点表与读取器，不改变原始提取和断裂计算。
+
+```bash
+python mmc_stress_strain.py d3plot --input Read_Points.xlsx --stress-unit MPa --output output/local_curve_01
+python mmc_stress_strain.py binout --input Binout_Points.xlsx --stress-unit MPa --output output/local_curve_02
+```
+
+两条命令按实际文件类型选择一条。d3plot 表用 `mmc_d3plot.py template` 生成；binout 表用 `mmc_binout.py template` 生成，仍须确认实际 branch、分量字段与层排列。binout 必须已输出单元应力和 EPS；只有反力/位移的 binout 不能走此入口。
+
+已读取过的 `MMC_Extracted_History.xlsx` 也可直接转换，无需重新读取大文件：
+
+```bash
+python mmc_stress_strain.py history --input MMC_Extracted_History.xlsx --stress-unit MPa --output output/local_curve_03
+```
+
+每个指定单元/存储层分别导出 PNG、完整历史 CSV、`Point_001_Hardening_Input.xlsx` 等候选表，以及审核报告。横轴 EPS，纵轴 von Mises 等效应力 `Sigma_eq`；不是轴向应力—总应变或整个试样的工程曲线。`--stress-unit` 由用户按模型单位体系指定，不会自动换算。
+
+候选输入 `Stress_Strain.Enabled` 初始全部为 FALSE。查看 `Source_History` 和损伤/加载证据后，人工启用未损伤、单调加载塑性段，并设定 `Plastic_Min/Max`、`MMC_Min/Max`，再用 `mmc_hardening.py fit` 标定。没有因应力下降、EPS 重复或突变自动删除行；不自动识别损伤开始。EPS 为0的弹性段无法据此识别 E。
+
+仅有 Alive=TRUE 不意味着材料未损伤；局部曲线反映既有模型响应，用于复现/核对，不能当作新的独立材料试验。MAT24 的应力—塑性应变定义参见 [LS-DYNA 官方塑性材料说明](https://ansyshelp.ansys.com/public/Views/Secured/corp/v251/en/lsdyna_ug/exd_ag_lsd_mat_plast.html)。
+
+直接曲线导出新增12项测试，与原有测试合计 **159项通过**。DP590六工况真实d3plot已完成读取→曲线→候选硬化输入的技术检查，EPS和等效应力逐行保持至Excel序列化精度。binout导出接口复用原读取器，新增测试覆盖接口和失败状态传递；这些DP590 binout缺少单元应力/EPS，因此没有用它们验证真实binout应力曲线。

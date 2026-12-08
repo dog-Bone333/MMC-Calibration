@@ -158,3 +158,20 @@ python examples/run_dp590_full_flow.py --source-root "D:/GISSMO_Agent_v1" --card
 它会比较本次提取值与旧审计表，并检查源文件前后哈希。缺少既有 DP590 审计文件时使用上面的通用三个步骤；不要编造 CSV 中的历史观测值来绕过检查。该演示固定 E=210000 MPa、ν=0.3，强化拟合 EPS=0～1，独立 A/n 区间 EPS=0.02～1，不能照搬这些数值到其他材料。
 
 GitHub 仓库只保存程序、文档和合成测试，不包含真实材料卡、试验数据、d3plot 或本机运行结果。
+
+
+## 如果应力—应变数据也来自有限元结果
+
+可以复用第二步的选点配置，直接生成“等效应力—等效塑性应变”曲线：
+
+```bash
+python mmc_stress_strain.py d3plot --input Read_Points.xlsx --stress-unit MPa --output output/local_curve_01
+```
+
+输出的 `stress_strain/Point_001_Hardening_Input.xlsx` 已将 EPS 填入 Strain、Sigma_eq 填入 Stress，逐行保留对应时间及单元/层信息于 Source_History。所有 Enabled 默认 FALSE，需你依据加载/损伤证据明确启用合适的塑性段，并修改拟合区间。然后运行：
+
+```bash
+python mmc_hardening.py fit --input output/local_curve_01/stress_strain/Point_001_Hardening_Input.xlsx --output output/hardening_from_FE_01
+```
+
+支持 `binout` 入口，但要求实际含有同一积分层的单元应力/EPS，配置方式见 README。已有提取工作簿可用 `history` 入口。不会从仅含反力/位移的 binout 推算局部等效应力，也没有用 EPS 代替总应变来拟合 E。
