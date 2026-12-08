@@ -4,10 +4,20 @@
 
 数据准备和逐步运行请先看 [数据提供指南](DATA_GUIDE.md)。
 
+## 直接在 VS Code 运行
+
+打开 `run_manual.py`，修改顶部的数据路径和 `STEP`，点击 Run Python File 即可。不需要 workspace。详细步骤见 [独立运行指南](QUICK_START.md)。
+
+新入口支持 Flachzug 连续塑性加载段自动选择、四种强化模型标定，以及将通过门槛的 A/n 传给当前 DP590 六工况 MMC 拟合。原始数据保留；自动选择不等于验证未损伤。
+
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
+| `run_manual.py` | 修改步骤和路径后直接运行的 DP590 示例入口 |
+| `run_vscode.py` | 分阶段执行及最近一次 A/n 结果校验 |
+| `run_local_calibration.py` | DP590 六工况的硬化到 MMC 数据衔接 |
+| `auto_select_loading.py` | 连续塑性加载候选段选择，另存副本和审计记录 |
 | `mmc_stress_strain.py` | 复用 d3plot/binout 读取器导出局部等效应力—EPS 曲线和待审核硬化输入 |
 | `hardening_models.py` | Hollomon、Swift、Voce、Swift–Voce 公式、拟合与独立 A/n 近似 |
 | `mmc_hardening.py` | 弹塑性输入模板、数据转换、模型比较和报告入口 |

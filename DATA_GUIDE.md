@@ -1,5 +1,7 @@
 # 如何提供数据与运行 MMC 标定
 
+只想在 VS Code 中直接运行：先看 [独立运行指南](QUICK_START.md)，配置 `run_manual.py`。
+
 你需要提供两类数据：**应力—应变曲线**和**多个断裂工况的观测**。A、n 由硬化模块计算；d3plot 只提供文件路径还不够，需要明确单元与存储层。首次使用可按下面三个步骤完成。
 
 代码放在同一文件夹即可，不需要安装本项目。运行环境需已具备 Python、NumPy、SciPy、pandas、openpyxl、matplotlib、Plotly；读取 d3plot 还需要 lasso-python。脚本运行不联网、不下载库、不调用 LS-DYNA。公司电脑缺少这些库时，单独复制代码无法运行。
